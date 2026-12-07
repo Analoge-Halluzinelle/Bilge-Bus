@@ -211,6 +211,7 @@ def map_input_path(path: str, input_mode: str) -> str:
 
   mapping = {
       "electrical.solar.panel.voltage": "electrical.mains.dc.voltage",
+      "electrical.solar.panel.current": "electrical.mains.dc.current",
       "electrical.solar.panel.power": "electrical.mains.dc.power",
       "electrical.solar.panel.power.estimated": (
           "electrical.mains.dc.power.estimated"
@@ -227,6 +228,7 @@ def poll_cycle(
 ) -> dict[str, object]:
   raw_readings: dict[str, object] = {}
 
+  # 1. Vbat
   v_bat = read_i16_scaled(ser, 0xEDD5, 0.01, "batteryVoltage", logger)
   if v_bat is None:
     v_bat = read_u16_scaled(
@@ -235,17 +237,11 @@ def poll_cycle(
   if v_bat is not None:
     raw_readings["electrical.solar.charger.battery.voltage"] = v_bat
 
-  v_pv = read_u16_scaled(ser, 0xEDBB, 0.01, "panelVoltage", logger)
-  if v_pv is not None:
-    raw_readings["electrical.solar.panel.voltage"] = v_pv
-
+  # 2. Ibat
   i_bat_raw = read_i16_scaled(ser, 0xEDD7, 0.1, "batteryCurrent", logger)
-
   i_load = read_i16_scaled(ser, 0xEDAD, 0.1, "loadCurrent", logger)
   if i_load is None:
     i_load = read_i16_scaled(ser, 0xED8D, 0.1, "loadCurrent_alt", logger)
-  if i_load is not None:
-    raw_readings["electrical.solar.charger.load.current"] = i_load
 
   i_bat = i_bat_raw
   if (
@@ -261,10 +257,50 @@ def poll_cycle(
   if i_bat is not None:
     raw_readings["electrical.solar.charger.battery.current"] = i_bat
 
-  p_pv = read_u16_scaled(ser, 0xEDBC, 0.01, "panelPower", logger)
-  if p_pv is not None:
-    raw_readings["electrical.solar.panel.power"] = p_pv
+  # 3. Pbat
+  if isinstance(v_bat, (int, float)) and isinstance(i_bat, (int, float)):
+    raw_readings["electrical.solar.charger.battery.power"] = round(
+        float(v_bat) * float(i_bat), 2
+    )
 
+  # 4. Vin
+  v_pv = read_u16_scaled(ser, 0xEDBB, 0.01, "panelVoltage", logger)
+  if v_pv is not None:
+    raw_readings["electrical.solar.panel.voltage"] = v_pv
+
+  # 6. Pin (vor Iin berechnen, damit Iin direkt aus Pin / Vin abgeleitet werden kann)
+  p_pv = read_u16_scaled(ser, 0xEDBC, 0.01, "panelPower", logger)
+  p_pv_eff: float | None = None
+  if p_pv is not None:
+    p_pv_eff = float(p_pv)
+    raw_readings["electrical.solar.panel.power"] = p_pv
+  elif isinstance(v_pv, (int, float)) and isinstance(i_bat, (int, float)):
+    p_pv_eff = round(max(0.0, float(v_pv) * float(i_bat)), 2)
+    raw_readings["electrical.solar.panel.power.estimated"] = p_pv_eff
+
+  # 5. Iin (berechnet aus Pin / Vin)
+  if (
+      isinstance(v_pv, (int, float))
+      and float(v_pv) > 0.0
+      and isinstance(p_pv_eff, (int, float))
+  ):
+    i_pv_calc = round(float(p_pv_eff) / float(v_pv), 2)
+    raw_readings["electrical.solar.panel.current"] = i_pv_calc
+    logger.debug(
+        "  -> panelCurrent_calculated (Pin/Vin): %s", i_pv_calc
+    )
+
+  # 7. Ild
+  if i_load is not None:
+    raw_readings["electrical.solar.charger.load.current"] = i_load
+
+  # 8. Pld
+  if isinstance(v_bat, (int, float)) and isinstance(i_load, (int, float)):
+    raw_readings["electrical.solar.charger.load.power"] = round(
+        float(v_bat) * float(i_load), 2
+    )
+
+  # Tageszähler & Statuswerte
   raw_hist = read_register_raw(ser, 0x1050, logger, min_payload_bytes=9)
   if raw_hist and len(raw_hist) >= 9:
     yield_raw, consumed_raw = struct.unpack("<xII", raw_hist[:9])
@@ -284,25 +320,6 @@ def poll_cycle(
   load_state = read_u8_register(ser, 0xEDA8, "loadOutputState", logger)
   if load_state is not None:
     raw_readings["electrical.solar.charger.load.state"] = load_state
-
-  if isinstance(v_bat, (int, float)) and isinstance(i_bat, (int, float)):
-    raw_readings["electrical.solar.charger.battery.power"] = round(
-        float(v_bat) * float(i_bat), 2
-    )
-
-  if isinstance(v_bat, (int, float)) and isinstance(i_load, (int, float)):
-    raw_readings["electrical.solar.charger.load.power"] = round(
-        float(v_bat) * float(i_load), 2
-    )
-
-  if (
-      p_pv is None
-      and isinstance(v_pv, (int, float))
-      and isinstance(i_bat, (int, float))
-  ):
-    raw_readings["electrical.solar.panel.power.estimated"] = round(
-        max(0.0, float(v_pv) * float(i_bat)), 2
-    )
 
   return {
       map_input_path(k, input_mode).lower(): v for k, v in raw_readings.items()
@@ -343,6 +360,22 @@ def format_cycle_summary(
       if input_mode == "mains"
       else "electrical.solar.panel.voltage"
   )
+  pv_curr_key = (
+      "electrical.mains.dc.current"
+      if input_mode == "mains"
+      else "electrical.solar.panel.current"
+  )
+  pv_power_key = (
+      "electrical.mains.dc.power"
+      if input_mode == "mains"
+      else "electrical.solar.panel.power"
+  )
+  if pv_power_key not in readings:
+    pv_power_key = (
+        "electrical.mains.dc.power.estimated"
+        if input_mode == "mains"
+        else "electrical.solar.panel.power.estimated"
+    )
   yield_key = (
       "electrical.mains.charger.yield.today"
       if input_mode == "mains"
@@ -354,6 +387,8 @@ def format_cycle_summary(
       ("I_bat", "electrical.solar.charger.battery.current", "A"),
       ("P_bat", "electrical.solar.charger.battery.power", "W"),
       ("V_in", pv_volt_key, "V"),
+      ("I_in", pv_curr_key, "A"),
+      ("P_in", pv_power_key, "W"),
       ("I_ld", "electrical.solar.charger.load.current", "A"),
       ("P_ld", "electrical.solar.charger.load.power", "W"),
       ("E_tdy", yield_key, "Wh"),
