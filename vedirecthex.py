@@ -97,12 +97,11 @@ def verify_checksum(line: str) -> bool:
   try:
     if not line.startswith(":") or len(line) < 4:
       return False
-    cmd_nibble = int(line[1], 16)
-    rest = line[2:]
-    if len(rest) % 2 != 0:
+    hex_part = line[1:]
+    if len(hex_part) % 2 != 0:
       return False
-    data_bytes = bytes.fromhex(rest)
-    return ((cmd_nibble + sum(data_bytes)) & 0xFF) == 0x55
+    frame_bytes = bytes.fromhex(hex_part)
+    return (sum(frame_bytes) & 0xFF) == 0x55
   except ValueError:
     return False
 
@@ -236,13 +235,13 @@ def poll_cycle(
   if v_bat is not None:
     raw_readings["electric.battery.voltage"] = v_bat
 
-  # 2. Ibat
-  i_bat_raw = read_i16_scaled(ser, 0xEDD7, 0.1, "batteryCurrent", logger)
+  # 2. Ibat & Iload (0xEDD7 enthält bei aktivem Load-Ausgang oft Batterie- + Laststrom)
+  i_bat_raw = read_i16_scaled(ser, 0xEDD7, 0.1, "batteryCurrent_raw", logger)
   i_load = read_i16_scaled(ser, 0xEDAD, 0.1, "loadCurrent", logger)
   if i_load is None:
     i_load = read_i16_scaled(ser, 0xED8D, 0.1, "loadCurrent_alt", logger)
 
-  i_bat = i_bat_raw
+  i_bat: float | None = i_bat_raw
   if (
       (i_bat is None or i_bat == 0.0)
       and isinstance(i_load, (int, float))
@@ -251,6 +250,19 @@ def poll_cycle(
     i_bat = round(-abs(float(i_load)), 2)
     logger.debug(
         "  -> batteryCurrent_effective (aus loadCurrent): %s", i_bat
+    )
+  elif (
+      isinstance(i_bat_raw, (int, float))
+      and float(i_bat_raw) > 0.0
+      and isinstance(i_load, (int, float))
+  ):
+    load_pos = max(0.0, float(i_load))
+    i_bat = round(max(0.0, float(i_bat_raw) - load_pos), 2)
+    logger.debug(
+        "  -> batteryCurrent_net (raw=%.2fA - load=%.2fA): %.2fA",
+        float(i_bat_raw),
+        load_pos,
+        i_bat,
     )
 
   if i_bat is not None:
@@ -273,8 +285,8 @@ def poll_cycle(
   if p_pv is not None:
     p_pv_eff = float(p_pv)
     raw_readings["electric.solar.power"] = p_pv
-  elif isinstance(v_pv, (int, float)) and isinstance(i_bat, (int, float)):
-    p_pv_eff = round(max(0.0, float(v_pv) * float(i_bat)), 2)
+  elif isinstance(v_pv, (int, float)) and isinstance(i_bat_raw, (int, float)):
+    p_pv_eff = round(max(0.0, float(v_pv) * float(i_bat_raw)), 2)
     raw_readings["electric.solar.power.estimated"] = p_pv_eff
 
   # 5. Iin (berechnet aus Pin / Vin)

@@ -13,6 +13,10 @@ MQTT_PORT = 1883
 DELTA_TOPIC = "main/vessels/self/delta"
 SOURCE_LABEL = "batterystate"
 
+# MPPT Charge States (VE.Direct)
+MPPT_STATE_ABSORPTION = 4
+MPPT_STATE_FLOAT = 5
+
 # >>> LOGLEVEL DIREKT IM SKRIPT ÄNDERN (0 = Fehler/Start, 1 = Summary, 2 = Debug) — per --verbosity überschreibbar <<<
 DEFAULT_VERBOSITY = 2
 
@@ -93,6 +97,8 @@ def load_state(logger: logging.Logger) -> dict:
       "prev_yield_today": None,  # letzter gesehener Tagesertrag (yield.today)
       "prev_load_today": None,  # letzter gesehener Tagesverbrauch (consumption.today)
       "empty_since": None,
+      "prev_mppt_chargestate": None,
+      "saw_absorption": False,
   }
   if not STATE_FILE.exists():
     return default_state
@@ -218,20 +224,50 @@ def detect_new_chargestate(
   load_state = telemetry.get("load_state")
   current_state = int(state.get("chargestate", 1))
 
-  if (
-      mppt_state in (4, 5)
-      and isinstance(v_bat, (int, float))
-      and v_bat >= FULL_MIN_VOLTAGE
+  prev_mppt = state.get("prev_mppt_chargestate")
+  saw_absorption = bool(state.get("saw_absorption", False))
+
+  if isinstance(mppt_state, (int, float)):
+    mppt_int = int(mppt_state)
+    if mppt_int == MPPT_STATE_ABSORPTION:
+      saw_absorption = True
+  else:
+    mppt_int = None
+
+  # Übergang von Absorption (4) auf Float (5) prüfen
+  transition_abs_to_float = mppt_int == MPPT_STATE_FLOAT and (
+      prev_mppt == MPPT_STATE_ABSORPTION or saw_absorption
+  )
+
+  # Merker nach erkanntem Übergang aus Absorption auf Float verbrauchen,
+  # damit ein späterer Sprung ohne vorherige Absorption nicht fälschlich triggert.
+  if mppt_int == MPPT_STATE_FLOAT and saw_absorption:
+    saw_absorption = False
+  elif mppt_int is not None and mppt_int not in (
+      MPPT_STATE_ABSORPTION,
+      MPPT_STATE_FLOAT,
   ):
-    if not isinstance(i_bat, (int, float)) or i_bat <= FULL_MAX_CHARGE_CURRENT:
-      state["empty_since"] = None
-      return 2
+    saw_absorption = False
+
+  if mppt_int is not None:
+    state["prev_mppt_chargestate"] = mppt_int
+  state["saw_absorption"] = saw_absorption
+
+  voltage_ok = isinstance(v_bat, (int, float)) and v_bat >= FULL_MIN_VOLTAGE
+  current_ok = (
+      not isinstance(i_bat, (int, float)) or i_bat <= FULL_MAX_CHARGE_CURRENT
+  )
+
+  if transition_abs_to_float and voltage_ok and current_ok:
+    state["empty_since"] = None
+    return 2
 
   low_voltage = (
       isinstance(v_bat, (int, float)) and v_bat <= EMPTY_VOLTAGE_THRESHOLD
   )
   load_cut_off = load_state == 0
   if low_voltage or load_cut_off:
+    state["saw_absorption"] = False
     if state.get("empty_since") is None:
       state["empty_since"] = now_mono
     elif (now_mono - float(state["empty_since"])) >= EMPTY_DEBOUNCE_SEC:
