@@ -209,20 +209,15 @@ def read_u16_scaled(
 
 
 def map_input_path(path: str, input_mode: str) -> str:
-  """Biegt bei --input mains die Eingangs-/Ertragspfade auf electrical.mains.* um."""
+  """Biegt bei --input mains die Eingangspfade auf electric.mains.* um."""
   if input_mode != "mains":
     return path
 
   mapping = {
-      "electrical.solar.panel.voltage": "electrical.mains.dc.voltage",
-      "electrical.solar.panel.current": "electrical.mains.dc.current",
-      "electrical.solar.panel.power": "electrical.mains.dc.power",
-      "electrical.solar.panel.power.estimated": (
-          "electrical.mains.dc.power.estimated"
-      ),
-      "electrical.solar.charger.yield.today": (
-          "electrical.mains.charger.yield.today"
-      ),
+      "electric.solar.voltage": "electric.mains.voltage",
+      "electric.solar.current": "electric.mains.current",
+      "electric.solar.power": "electric.mains.power",
+      "electric.solar.power.estimated": "electric.mains.power.estimated",
   }
   return mapping.get(path, path)
 
@@ -239,13 +234,13 @@ def poll_cycle(
         ser, 0xED8F, 0.01, "batteryVoltage_fallback", logger
     )
   if v_bat is not None:
-    raw_readings["electrical.solar.charger.battery.voltage"] = v_bat
+    raw_readings["electric.battery.voltage"] = v_bat
 
   # 2. Ibat
   i_bat_raw = read_i16_scaled(ser, 0xEDD7, 0.1, "batteryCurrent", logger)
   i_load = read_i16_scaled(ser, 0xEDAD, 0.1, "loadCurrent", logger)
   if i_load is None:
-    i_load = read_i16_scaled(ser, 0.1 and 0xED8D, 0.1, "loadCurrent_alt", logger)
+    i_load = read_i16_scaled(ser, 0xED8D, 0.1, "loadCurrent_alt", logger)
 
   i_bat = i_bat_raw
   if (
@@ -259,28 +254,28 @@ def poll_cycle(
     )
 
   if i_bat is not None:
-    raw_readings["electrical.solar.charger.battery.current"] = i_bat
+    raw_readings["electric.battery.current"] = i_bat
 
   # 3. Pbat
   if isinstance(v_bat, (int, float)) and isinstance(i_bat, (int, float)):
-    raw_readings["electrical.solar.charger.battery.power"] = round(
+    raw_readings["electric.battery.power"] = round(
         float(v_bat) * float(i_bat), 2
     )
 
   # 4. Vin
   v_pv = read_u16_scaled(ser, 0xEDBB, 0.01, "panelVoltage", logger)
   if v_pv is not None:
-    raw_readings["electrical.solar.panel.voltage"] = v_pv
+    raw_readings["electric.solar.voltage"] = v_pv
 
   # 6. Pin (vor Iin berechnen, damit Iin direkt aus Pin / Vin abgeleitet werden kann)
   p_pv = read_u16_scaled(ser, 0xEDBC, 0.01, "panelPower", logger)
   p_pv_eff: float | None = None
   if p_pv is not None:
     p_pv_eff = float(p_pv)
-    raw_readings["electrical.solar.panel.power"] = p_pv
+    raw_readings["electric.solar.power"] = p_pv
   elif isinstance(v_pv, (int, float)) and isinstance(i_bat, (int, float)):
     p_pv_eff = round(max(0.0, float(v_pv) * float(i_bat)), 2)
-    raw_readings["electrical.solar.panel.power.estimated"] = p_pv_eff
+    raw_readings["electric.solar.power.estimated"] = p_pv_eff
 
   # 5. Iin (berechnet aus Pin / Vin)
   if (
@@ -289,18 +284,18 @@ def poll_cycle(
       and isinstance(p_pv_eff, (int, float))
   ):
     i_pv_calc = round(float(p_pv_eff) / float(v_pv), 2)
-    raw_readings["electrical.solar.panel.current"] = i_pv_calc
+    raw_readings["electric.solar.current"] = i_pv_calc
     logger.debug(
         "  -> panelCurrent_calculated (Pin/Vin): %s", i_pv_calc
     )
 
   # 7. Ild
   if i_load is not None:
-    raw_readings["electrical.solar.charger.load.current"] = i_load
+    raw_readings["electric.load.current"] = i_load
 
   # 8. Pld
   if isinstance(v_bat, (int, float)) and isinstance(i_load, (int, float)):
-    raw_readings["electrical.solar.charger.load.power"] = round(
+    raw_readings["electric.load.power"] = round(
         float(v_bat) * float(i_load), 2
     )
 
@@ -309,21 +304,21 @@ def poll_cycle(
   if raw_hist and len(raw_hist) >= 9:
     yield_raw, consumed_raw = struct.unpack("<xII", raw_hist[:9])
     if yield_raw != 0xFFFFFFFF:
-      raw_readings["electrical.solar.charger.yield.today"] = round(
+      raw_readings["electric.meter.yield.today"] = round(
           yield_raw * 10.0, 1
       )
     if consumed_raw != 0xFFFFFFFF:
-      raw_readings["electrical.solar.charger.loadconsumption.today"] = round(
+      raw_readings["electric.meter.consumption.today"] = round(
           consumed_raw * 10.0, 1
       )
 
   charge_state = read_u8_register(ser, 0x0201, "chargeState", logger)
   if charge_state is not None:
-    raw_readings["electrical.solar.charger.chargestate"] = charge_state
+    raw_readings["electric.battery.chargestate"] = charge_state
 
   load_state = read_u8_register(ser, 0xEDA8, "loadOutputState", logger)
   if load_state is not None:
-    raw_readings["electrical.solar.charger.load.state"] = load_state
+    raw_readings["electric.load.state"] = load_state
 
   mapped: dict[str, object] = {
       map_input_path(k, input_mode).lower(): v for k, v in raw_readings.items()
@@ -333,13 +328,13 @@ def poll_cycle(
   # gesetzt werden, damit nur ein Eingang gleichzeitig als aktiv erscheint.
   if input_mode == "mains":
     for solar_path in (
-        "electrical.solar.panel.voltage",
-        "electrical.solar.panel.current",
-        "electrical.solar.panel.power",
+        "electric.solar.voltage",
+        "electric.solar.current",
+        "electric.solar.power",
     ):
       mapped[solar_path] = SOLAR_INACTIVE_VALUE
-    if "electrical.solar.panel.power.estimated" in mapped:
-      mapped["electrical.solar.panel.power.estimated"] = SOLAR_INACTIVE_VALUE
+    if "electric.solar.power.estimated" in mapped:
+      mapped["electric.solar.power.estimated"] = SOLAR_INACTIVE_VALUE
     logger.debug(
         "  -> input_mode=mains: Solar-Eingänge auf %s gesetzt",
         SOLAR_INACTIVE_VALUE,
@@ -378,53 +373,48 @@ def format_cycle_summary(
     return f"Zyklus #{cycle}: 0 HEX-Werte erhalten ({elapsed:.2f}s)"
 
   pv_volt_key = (
-      "electrical.mains.dc.voltage"
+      "electric.mains.voltage"
       if input_mode == "mains"
-      else "electrical.solar.panel.voltage"
+      else "electric.solar.voltage"
   )
   pv_curr_key = (
-      "electrical.mains.dc.current"
+      "electric.mains.current"
       if input_mode == "mains"
-      else "electrical.solar.panel.current"
+      else "electric.solar.current"
   )
   pv_power_key = (
-      "electrical.mains.dc.power"
+      "electric.mains.power"
       if input_mode == "mains"
-      else "electrical.solar.panel.power"
+      else "electric.solar.power"
   )
   if pv_power_key not in readings:
     pv_power_key = (
-        "electrical.mains.dc.power.estimated"
+        "electric.mains.power.estimated"
         if input_mode == "mains"
-        else "electrical.solar.panel.power.estimated"
+        else "electric.solar.power.estimated"
     )
-  yield_key = (
-      "electrical.mains.charger.yield.today"
-      if input_mode == "mains"
-      else "electrical.solar.charger.yield.today"
-  )
 
   summary = [
-      ("V_bat", "electrical.solar.charger.battery.voltage", "V"),
-      ("I_bat", "electrical.solar.charger.battery.current", "A"),
-      ("P_bat", "electrical.solar.charger.battery.power", "W"),
+      ("V_bat", "electric.battery.voltage", "V"),
+      ("I_bat", "electric.battery.current", "A"),
+      ("P_bat", "electric.battery.power", "W"),
       ("V_in", pv_volt_key, "V"),
       ("I_in", pv_curr_key, "A"),
       ("P_in", pv_power_key, "W"),
-      ("I_ld", "electrical.solar.charger.load.current", "A"),
-      ("P_ld", "electrical.solar.charger.load.power", "W"),
-      ("E_tdy", yield_key, "Wh"),
-      ("L_tdy", "electrical.solar.charger.loadconsumption.today", "Wh"),
+      ("I_ld", "electric.load.current", "A"),
+      ("P_ld", "electric.load.power", "W"),
+      ("E_tdy", "electric.meter.yield.today", "Wh"),
+      ("L_tdy", "electric.meter.consumption.today", "Wh"),
   ]
   parts = [
       f"{lbl}={readings[path]}{unit}"
       for lbl, path, unit in summary
       if path in readings
   ]
-  if "electrical.solar.charger.chargestate" in readings:
-    parts.append(f"CS={readings['electrical.solar.charger.chargestate']}")
-  if "electrical.solar.charger.load.state" in readings:
-    parts.append(f"LS={readings['electrical.solar.charger.load.state']}")
+  if "electric.battery.chargestate" in readings:
+    parts.append(f"CS={readings['electric.battery.chargestate']}")
+  if "electric.load.state" in readings:
+    parts.append(f"LS={readings['electric.load.state']}")
 
   extra = f" | {', '.join(parts)}" if parts else ""
   return (

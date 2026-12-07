@@ -25,10 +25,17 @@ FULL_MAX_CHARGE_CURRENT = 1.5
 DEFAULT_LOG_FILE = Path(__file__).resolve().with_name("batterystate.log")
 STATE_FILE = Path(__file__).resolve().with_name("batterystate_state.json")
 
-CHARGER_PREFIXES = (
-    "electrical.solar.charger.",
-    "electrical.mains.charger.",
-)
+INPUT_PATH_TO_TELEMETRY_KEY = {
+    "electric.battery.voltage": "battery_voltage",
+    "electric.battery.current": "battery_current",
+    "electric.battery.power": "battery_power",
+    "electric.load.current": "load_current",
+    "electric.load.power": "load_power",
+    "electric.battery.chargestate": "mppt_chargestate",
+    "electric.load.state": "load_state",
+    "electric.meter.yield.today": "yield_today",
+    "electric.meter.consumption.today": "load_today",
+}
 
 
 @dataclass(frozen=True)
@@ -77,15 +84,6 @@ def iso_now() -> str:
   )
 
 
-def strip_charger_prefix(path: str) -> tuple[str, str] | None:
-  """Trennt 'electrical.solar.charger.' oder 'electrical.mains.charger.' vom Signalnamen."""
-  for prefix in CHARGER_PREFIXES:
-    if path.startswith(prefix):
-      mode = "mains" if ".mains." in prefix else "solar"
-      return mode, path[len(prefix) :]
-  return None
-
-
 def load_state(logger: logging.Logger) -> dict:
   default_state = {
       "chargestate": 1,  # 0 = leer, 1 = anwesend/zwischen, 2 = voll
@@ -93,7 +91,7 @@ def load_state(logger: logging.Logger) -> dict:
       "chargecapacity": None,  # gemessene Ladekapazität in Wh (leer -> voll)
       "loadcapacity": None,  # gemessene Entladekapazität in Wh (voll -> leer)
       "prev_yield_today": None,  # letzter gesehener Tagesertrag (yield.today)
-      "prev_load_today": None,  # letzter gesehener Tagesverbrauch (loadconsumption.today)
+      "prev_load_today": None,  # letzter gesehener Tagesverbrauch (consumption.today)
       "empty_since": None,
   }
   if not STATE_FILE.exists():
@@ -275,14 +273,14 @@ def step_energy_and_state(
       telemetry.get("yield_today"),
       "prev_yield_today",
       state,
-      "yield.today",
+      "electric.meter.yield.today",
       logger,
   )
   d_load = update_counter_delta(
       telemetry.get("load_today"),
       "prev_load_today",
       state,
-      "loadconsumption.today",
+      "electric.meter.consumption.today",
       logger,
   )
 
@@ -320,28 +318,28 @@ def step_energy_and_state(
     state["diff_wh"] = 0.0
 
   out_values = [
-      {"path": "battery.state.chargestate", "value": state["chargestate"]},
+      {"path": "electric.battery.state", "value": state["chargestate"]},
       {
-          "path": "battery.state.diff",
+          "path": "electric.battery.diff",
           "value": round(float(state["diff_wh"]), 2),
       },
   ]
 
   if isinstance(state.get("chargecapacity"), (int, float)):
     out_values.append({
-        "path": "battery.state.chargecapacity",
+        "path": "electric.battery.chargecapacity",
         "value": state["chargecapacity"],
     })
 
   if isinstance(state.get("loadcapacity"), (int, float)):
     out_values.append({
-        "path": "battery.state.loadcapacity",
+        "path": "electric.battery.loadcapacity",
         "value": state["loadcapacity"],
     })
 
   soc = compute_soc_decimal(state, telemetry)
   if soc is not None:
-    out_values.append({"path": "battery.state.soc", "value": soc})
+    out_values.append({"path": "electric.battery.soc", "value": soc})
 
   if verbosity >= 1:
     logger.info(
@@ -449,35 +447,13 @@ def main() -> None:
         val = item.get("value")
         if not isinstance(path, str):
           continue
-        stripped = strip_charger_prefix(path)
-        if stripped is None:
+        telem_key = INPUT_PATH_TO_TELEMETRY_KEY.get(path)
+        if telem_key is None:
           continue
-        mode_from_path, sub_path = stripped
-        effective_mode = input_mode or mode_from_path
-        telemetry["input_mode"] = effective_mode
-
-        if sub_path == "battery.voltage":
-          telemetry["battery_voltage"] = val
-        elif sub_path == "battery.current":
-          telemetry["battery_current"] = val
-        elif sub_path == "battery.power":
-          telemetry["battery_power"] = val
-        elif sub_path == "load.current":
-          telemetry["load_current"] = val
-        elif sub_path == "load.power":
-          telemetry["load_power"] = val
-        elif sub_path == "chargestate":
-          telemetry["mppt_chargestate"] = val
-        elif sub_path == "load.state":
-          telemetry["load_state"] = val
-        elif sub_path == "yield.today":
-          telemetry["yield_today"] = val
-        elif sub_path == "loadconsumption.today":
-          telemetry["load_today"] = val
-
-        logger.debug(
-            "Delta übernommen [%s]: %s = %s", effective_mode, sub_path, val
-        )
+        if input_mode:
+          telemetry["input_mode"] = input_mode
+        telemetry[telem_key] = val
+        logger.debug("Delta übernommen: %s = %s", path, val)
 
   client.on_connect = on_connect
   client.on_disconnect = on_disconnect
