@@ -97,11 +97,12 @@ def verify_checksum(line: str) -> bool:
   try:
     if not line.startswith(":") or len(line) < 4:
       return False
-    hex_part = line[1:]
-    if len(hex_part) % 2 != 0:
+    cmd_nibble = int(line[1], 16)
+    rest = line[2:]
+    if len(rest) % 2 != 0:
       return False
-    frame_bytes = bytes.fromhex(hex_part)
-    return (sum(frame_bytes) & 0xFF) == 0x55
+    data_bytes = bytes.fromhex(rest)
+    return ((cmd_nibble + sum(data_bytes)) & 0xFF) == 0x55
   except ValueError:
     return False
 

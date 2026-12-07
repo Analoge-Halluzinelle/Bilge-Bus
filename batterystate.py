@@ -22,6 +22,7 @@ DEFAULT_VERBOSITY = 2
 
 LOOP_INTERVAL_SEC = 30.0
 EMPTY_DEBOUNCE_SEC = 30.0
+FLOAT_CATCHUP_SEC = 90.0
 EMPTY_VOLTAGE_THRESHOLD = 11.50
 FULL_MIN_VOLTAGE = 13.75
 FULL_MAX_CHARGE_CURRENT = 1.5
@@ -97,6 +98,7 @@ def load_state(logger: logging.Logger) -> dict:
       "prev_yield_today": None,  # letzter gesehener Tagesertrag (yield.today)
       "prev_load_today": None,  # letzter gesehener Tagesverbrauch (consumption.today)
       "empty_since": None,
+      "float_since": None,
       "prev_mppt_chargestate": None,
       "saw_absorption": False,
   }
@@ -234,7 +236,7 @@ def detect_new_chargestate(
   else:
     mppt_int = None
 
-  # Übergang von Absorption (4) auf Float (5) prüfen
+  # Regulärer Übergang von Absorption (4) auf Float (5)
   transition_abs_to_float = mppt_int == MPPT_STATE_FLOAT and (
       prev_mppt == MPPT_STATE_ABSORPTION or saw_absorption
   )
@@ -258,8 +260,25 @@ def detect_new_chargestate(
       not isinstance(i_bat, (int, float)) or i_bat <= FULL_MAX_CHARGE_CURRENT
   )
 
-  if transition_abs_to_float and voltage_ok and current_ok:
+  # Nachträglicher Catch-up, falls das Skript beim Wechsel 4 -> 5 aus war,
+  # der Regler jetzt aber stabil im Float (5) bei voller Batterie läuft.
+  float_catchup_reached = False
+  if (
+      mppt_int == MPPT_STATE_FLOAT
+      and voltage_ok
+      and current_ok
+      and current_state != 0
+  ):
+    if state.get("float_since") is None:
+      state["float_since"] = now_mono
+    elif (now_mono - float(state["float_since"])) >= FLOAT_CATCHUP_SEC:
+      float_catchup_reached = True
+  else:
+    state["float_since"] = None
+
+  if (transition_abs_to_float or float_catchup_reached) and voltage_ok and current_ok:
     state["empty_since"] = None
+    state["float_since"] = None
     return 2
 
   low_voltage = (
@@ -268,6 +287,7 @@ def detect_new_chargestate(
   load_cut_off = load_state == 0
   if low_voltage or load_cut_off:
     state["saw_absorption"] = False
+    state["float_since"] = None
     if state.get("empty_since") is None:
       state["empty_since"] = now_mono
     elif (now_mono - float(state["empty_since"])) >= EMPTY_DEBOUNCE_SEC:
