@@ -263,3 +263,51 @@ def step_energy_and_state(
       state,
       "yield.today",
       logger,
+  )
+  d_load = update_counter_delta(
+      telemetry.get("load_today"),
+      "prev_load_today",
+      state,
+      "loadconsumption.today",
+      logger,
+  )
+
+  if d_yield is not None or d_load is not None:
+    diff_wh += float(d_yield or 0.0) - float(d_load or 0.0)
+  elif dt_sec > 0:
+    p_bat = telemetry.get("battery_power")
+    p_load = telemetry.get("load_power")
+    if isinstance(p_bat, (int, float)):
+      diff_wh += float(p_bat) * (dt_sec / 3600.0)
+    elif isinstance(p_load, (int, float)) and float(p_load) > 0:
+      diff_wh -= float(p_load) * (dt_sec / 3600.0)
+
+  state["diff_wh"] = round(diff_wh, 3)
+
+  new_state = detect_new_chargestate(state, telemetry, now_mono)
+  state["chargestate"] = new_state
+
+  if new_state != old_state:
+    logger.info(
+        "Battery State Wechsel: %d -> %d (diff_wh=%.2f)",
+        old_state,
+        new_state,
+        state["diff_wh"],
+    )
+    if old_state == 0 and new_state == 2 and state["diff_wh"] > 0:
+      state["chargecapacity"] = round(state["diff_wh"], 2)
+      logger.info(
+          "Neue chargecapacity gesetzt: %.2f Wh", state["chargecapacity"]
+      )
+    elif old_state == 2 and new_state == 0 and state["diff_wh"] < 0:
+      state["loadcapacity"] = round(abs(state["diff_wh"]), 2)
+      logger.info("Neue loadcapacity gesetzt: %.2f Wh", state["loadcapacity"])
+
+    state["diff_wh"] = 0.0
+
+  out_values = [
+      {"path": "battery.state.chargestate", "value": state["chargestate"]},
+      {
+          "path": "battery.state.diff",
+          "value": round(float(state["diff_wh"]), 2),
+      },
