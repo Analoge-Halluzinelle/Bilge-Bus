@@ -21,6 +21,10 @@ MQTT_PORT = 1883
 DELTA_TOPIC = "main/vessels/self/delta"
 BASE_SOURCE_LABEL = "vedirect-hex-mppt-75-15"
 
+# Bei aktivem --input mains werden die Solar-Eingangspfade hart auf diesen Wert
+# gesetzt (0.0 für numerische Kurven; auf None ändern, falls NULL gewünscht).
+SOLAR_INACTIVE_VALUE: float | None = 0.0
+
 LOOP_DELAY_SEC = 5.0
 DEFAULT_LOG_FILE = Path(__file__).resolve().with_name("vedirecthex.log")
 
@@ -241,7 +245,7 @@ def poll_cycle(
   i_bat_raw = read_i16_scaled(ser, 0xEDD7, 0.1, "batteryCurrent", logger)
   i_load = read_i16_scaled(ser, 0xEDAD, 0.1, "loadCurrent", logger)
   if i_load is None:
-    i_load = read_i16_scaled(ser, 0xED8D, 0.1, "loadCurrent_alt", logger)
+    i_load = read_i16_scaled(ser, 0.1 and 0xED8D, 0.1, "loadCurrent_alt", logger)
 
   i_bat = i_bat_raw
   if (
@@ -321,9 +325,27 @@ def poll_cycle(
   if load_state is not None:
     raw_readings["electrical.solar.charger.load.state"] = load_state
 
-  return {
+  mapped: dict[str, object] = {
       map_input_path(k, input_mode).lower(): v for k, v in raw_readings.items()
   }
+
+  # Bei --input mains sollen die Solar-Eingangspfade hart auf SOLAR_INACTIVE_VALUE
+  # gesetzt werden, damit nur ein Eingang gleichzeitig als aktiv erscheint.
+  if input_mode == "mains":
+    for solar_path in (
+        "electrical.solar.panel.voltage",
+        "electrical.solar.panel.current",
+        "electrical.solar.panel.power",
+    ):
+      mapped[solar_path] = SOLAR_INACTIVE_VALUE
+    if "electrical.solar.panel.power.estimated" in mapped:
+      mapped["electrical.solar.panel.power.estimated"] = SOLAR_INACTIVE_VALUE
+    logger.debug(
+        "  -> input_mode=mains: Solar-Eingänge auf %s gesetzt",
+        SOLAR_INACTIVE_VALUE,
+    )
+
+  return mapped
 
 
 def publish_delta(
